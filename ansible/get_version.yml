@@ -1,0 +1,77 @@
+- hosts: all
+  gather_facts: no
+
+  tasks:
+    - shell: lsb_release -d | awk -F'\t' '{print $2}'
+      register: ubuntu
+      ignore_errors: yes
+
+    - shell: uname -r
+      register: kernel
+      ignore_errors: yes
+
+    - shell: nvidia-smi --query-gpu=driver_version --format=csv,noheader
+      register: nvidia
+      ignore_errors: yes
+
+    - shell: bash -lc 'nvcc --version | grep "release" | awk "{print \$6}" | sed "s/,//"'
+      register: cuda
+      ignore_errors: yes
+
+    - shell: docker --version | awk '{print $3}' | sed 's/,//'
+      register: docker
+      ignore_errors: yes
+
+    - shell: bash -lc 'conda --version | awk "{print \$2}"'
+      register: conda
+      ignore_errors: yes
+
+    - shell: bash -lc 'python3 --version | awk "{print \$2}"'
+      register: python
+      ignore_errors: yes
+
+    - shell: node_exporter --version | head -n1 | awk '{print $3}'
+      register: node_exporter
+      ignore_errors: yes
+
+    - shell: dcgm-exporter -v | awk '{print $NF}'
+      register: dcgm_exporter
+      ignore_errors: yes
+
+    - shell: ufw status | grep 'ALLOW' | grep -v '(v6)' | awk '{print $1}' | sed 's/,/ /g' | tr ' ' '\n' | sed 's#/tcp##;s#/udp##' | sort -n | uniq
+      register: ufw_ports
+      ignore_errors: yes
+      become: true
+
+    - set_fact:
+        env_info: |
+          ## {{ inventory_hostname }}
+          ---
+          | 组件 | 信息 |
+          |-|-|
+          | File | {{ img_name | default('未定义', true) }} |
+          | Commit | {{ commit_id | default('未定义', true) }} |
+          | OS | {{ ubuntu.stdout | default('获取错误', true) }} |
+          | Kernel | {{ kernel.stdout | default('获取错误', true) }} |
+          | Firewall | 已放行端口: {{ ufw_ports.stdout | default('未开启', true) | regex_replace('\n', ', ') }} |
+          | Python | {{ python.stdout | default('未安装', true) }} |
+          | Conda | {{ conda.stdout | default('未安装', true) }} |
+          | Docker | {{ docker.stdout | default('未安装', true) }} |
+          | NVIDIA | {{ nvidia.stdout | default('未安装', true) }} |
+          | CUDA | {{ cuda.stdout | default('未安装', true) }} |
+          | Node Exporter | {{ node_exporter.stdout | default('未安装', true) }} |
+          | DCGM Exporter | {{ dcgm_exporter.stdout | default('未安装', true) }} |
+          ---
+
+    - set_fact:
+        all_env_info: "{{ hostvars | dict2items | map(attribute='value.env_info') | select('defined') | list | join('\n') }}"
+      run_once: true
+
+    - copy:
+        dest: ./version.md
+        content: |
+          # 环境信息
+
+          {{ all_env_info }}
+      delegate_to: localhost
+      run_once: true

@@ -1,0 +1,303 @@
+- name: Ubuntu 系统配置 (2204/2404)
+  hosts: all
+  gather_facts: yes
+  become: yes
+
+  vars:
+    # ---- NVIDIA 驱动 & CUDA 版本 ----
+    # 可选组合: {driver: "550", cuda: "11-8"} | {driver: "570", cuda: "12-4"} | {driver: "570", cuda: "12-8"} | {driver: "580", cuda: "13-0"}
+    nvidia_driver_version: "580"
+    cuda_version: "13-0"
+
+    # ---- DCGM major 版本 (从 cuda_version 推算，通常不用改) ----
+    _dcgm_cuda: "cuda{{ cuda_version | regex_replace('^(\\d+)-.*', '\\1') }}"
+
+  tasks:
+    # ============================================================
+    # 1. 时区与语言环境
+    # ============================================================
+    - name: 设置时区
+      community.general.timezone:
+        name: Asia/Shanghai
+
+    - name: 设置系统语言环境
+      ansible.builtin.copy:
+        dest: /etc/locale.conf
+        content: |
+          LANG=zh_CN.UTF-8
+        mode: "0644"
+
+    - name: 设置默认语言环境
+      ansible.builtin.copy:
+        dest: /etc/default/locale
+        content: |
+          LANG=zh_CN.UTF-8
+        mode: "0644"
+
+    - name: 生成语言环境
+      ansible.builtin.locale_gen:
+        name: zh_CN.UTF-8
+
+    # ============================================================
+    # 2. Docker GPG key & APT 镜像源
+    # ============================================================
+    - name: 创建 /etc/apt/keyrings 目录
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: 下载并转换 Docker GPG key
+      ansible.builtin.shell:
+        cmd: >
+          curl -fsSL https://mirrors.cernet.edu.cn/docker-ce/linux/ubuntu/gpg
+          | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+        creates: /etc/apt/keyrings/docker.gpg
+
+    - name: 设置 Docker GPG key 权限
+      ansible.builtin.file:
+        path: /etc/apt/keyrings/docker.gpg
+        mode: "0644"
+
+    - name: 删除旧的 sources.list
+      ansible.builtin.file:
+        path: /etc/apt/sources.list
+        state: absent
+
+    - name: 删除 ubuntu.sources
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/ubuntu.sources
+        state: absent
+
+    - name: 写入 APT 镜像源
+      ansible.builtin.copy:
+        dest: "/etc/apt/sources.list.d/ubuntu-{{ ansible_distribution_version | replace('.', '') }}.sources"
+        content: |
+          Types: deb
+          URIs: https://mirrors.cernet.edu.cn/ubuntu
+          Suites: {{ ansible_distribution_release }} {{ ansible_distribution_release }}-updates {{ ansible_distribution_release }}-backports
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+          Types: deb
+          URIs: https://mirrors.cernet.edu.cn/ubuntu
+          Suites: {{ ansible_distribution_release }}-security
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+          Types: deb
+          URIs: https://mirrors.cernet.edu.cn/docker-ce/linux/ubuntu
+          Suites: {{ ansible_distribution_release }}
+          Components: stable
+          Signed-By: /etc/apt/keyrings/docker.gpg
+        mode: "0644"
+
+    # ============================================================
+    # 3. 禁用自动升级
+    # ============================================================
+    - name: 禁用 apt periodic
+      ansible.builtin.replace:
+        path: /etc/apt/apt.conf.d/10periodic
+        regexp: "1"
+        replace: "0"
+      ignore_errors: true
+
+    - name: 禁用 auto-upgrades
+      ansible.builtin.replace:
+        path: /etc/apt/apt.conf.d/20auto-upgrades
+        regexp: "1"
+        replace: "0"
+      ignore_errors: true
+
+    # ============================================================
+    # 4. 更新 APT 缓存 & 升级系统
+    # ============================================================
+    - name: Update and upgrade all packages
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: full
+        autoremove: true
+        purge: true
+        autoclean: true
+
+    # ============================================================
+    # 5. 安装基础软件包
+    # ============================================================
+    - name: 安装基础包
+      ansible.builtin.apt:
+        pkg:
+          - sudo
+          - wget
+          - curl
+          - net-tools
+          - nano
+          - vim
+          - tmux
+          - htop
+          - ncdu
+          - axel
+          - nvtop
+          - docker-ce
+        state: present
+
+    # ============================================================
+    # 6. 禁用 apt 更新提示
+    # ============================================================
+    - name: 禁用 motd / apt / update-notifier 相关 timer
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: false
+        masked: false
+      loop:
+        - motd-news.timer
+        - apt-daily.timer
+        - apt-daily-upgrade.timer
+        - update-notifier-download.timer
+        - update-notifier-motd.timer
+      ignore_errors: true
+
+    # ============================================================
+    # 7. SSH 安全配置
+    # ============================================================
+    - name: 写入 sshd 安全配置
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/00-user-init.conf
+        content: |
+          PermitRootLogin no
+          PasswordAuthentication yes
+          Port 22
+        mode: "0644"
+
+    - name: 为当前用户设置 sudo 免密
+      ansible.builtin.copy:
+        dest: "/etc/sudoers.d/90-{{ ansible_user }}"
+        content: "{{ ansible_user }} ALL=(ALL) NOPASSWD:ALL\n"
+        mode: "0440"
+        validate: visudo -cf %s
+
+    # ============================================================
+    # 8. 防火墙
+    # ============================================================
+    - name: UFW 放行端口
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "22"
+
+    # ============================================================
+    # 9. MOTD 定制
+    # ============================================================
+    - name: 移除默认 MOTD 脚本执行权限
+      ansible.builtin.file:
+        path: "{{ item }}"
+        mode: "0644"
+      loop:
+        - /etc/update-motd.d/10-help-text
+        - /etc/update-motd.d/90-updates-available
+        - /etc/update-motd.d/91-release-upgrade
+      ignore_errors: true
+
+    # ============================================================
+    # 10. Cloud-init 控制 (跳过 apt 步骤)
+    # ============================================================
+    - name: 控制 cloud-init 跳过 apt
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-skip-apt.cfg
+        content: |
+          apt:
+            preserve_sources_list: true
+        mode: "0644"
+
+    # ============================================================
+    # 11. 全局 pip 镜像源
+    # ============================================================
+    - name: 配置 pip 镜像源
+      ansible.builtin.copy:
+        dest: /etc/pip.conf
+        content: |
+          [global]
+          index-url=https://mirrors.cernet.edu.cn/pypi/web/simple
+        mode: "0644"
+
+    # ============================================================
+    # 12. NVIDIA GPU 驱动 & CUDA & DCGM
+    # ============================================================
+    - name: 下载 NVIDIA CUDA keyring
+      ansible.builtin.get_url:
+        url: "https://developer.download.nvidia.com/compute/cuda/repos/{{ {'jammy':'ubuntu2204','noble':'ubuntu2404'}[ansible_distribution_release] }}/x86_64/cuda-keyring_1.1-1_all.deb"
+        dest: /tmp/cuda-keyring.deb
+        mode: "0644"
+
+    - name: 安装 NVIDIA CUDA keyring
+      ansible.builtin.apt:
+        deb: /tmp/cuda-keyring.deb
+
+    - name: 清理 keyring deb
+      ansible.builtin.file:
+        path: /tmp/cuda-keyring.deb
+        state: absent
+
+    - name: Update apt cache after keyring
+      ansible.builtin.apt:
+        update_cache: true
+
+    - name: 封锁 Ubuntu 源的 NVIDIA 过渡包
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/block-ubuntu-nvidia
+        content: |
+          Package: nvidia-* nvidia-headless-* cuda-* libcuda* libnvidia-*
+          Pin: release o=Ubuntu
+          Pin-Priority: -1
+        mode: "0644"
+
+    - name: 安装 NVIDIA 驱动及 CUDA
+      ansible.builtin.apt:
+        pkg:
+          - "nvidia-headless-{{ nvidia_driver_version }}-open"
+          - "cuda-toolkit-{{ cuda_version }}"
+          - nvidia-container-toolkit
+        state: present
+
+    - name: 安装 nvidia-utils (仅 550 需要独立 utils 包)
+      ansible.builtin.apt:
+        pkg:
+          - "nvidia-utils-{{ nvidia_driver_version }}"
+        state: present
+      when: nvidia_driver_version == "550"
+
+    - name: 配置 nvidia-container-runtime 为 Docker 默认 runtime
+      ansible.builtin.command:
+        cmd: nvidia-ctk runtime configure --runtime=docker
+        creates: /etc/docker/daemon.json
+
+    - name: 添加 CUDA 环境变量
+      ansible.builtin.copy:
+        dest: /etc/profile.d/cuda.sh
+        content: |
+          export PATH=/usr/local/cuda/bin${PATH:+:${PATH}}
+          export LD_LIBRARY_PATH=/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+          export CUDA_HOME=/usr/local/cuda
+        mode: "0644"
+
+    - name: 创建 nvidia-persistenced override 目录
+      ansible.builtin.file:
+        path: /etc/systemd/system/nvidia-persistenced.service.d
+        state: directory
+        mode: "0755"
+
+    - name: 部署 nvidia-persistenced override
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nvidia-persistenced.service.d/override.conf
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=/usr/bin/nvidia-persistenced --user nvidia-persistenced
+        mode: "0644"
+
+    - name: 启用 nvidia-persistenced
+      ansible.builtin.systemd:
+        name: nvidia-persistenced
+        enabled: true
+        daemon_reload: true
