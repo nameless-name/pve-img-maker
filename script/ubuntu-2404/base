@@ -1,0 +1,70 @@
+#!/bin/bash
+# 设置时区为中国
+timezone Asia/Shanghai
+
+# 设置语言环境为中文
+write /etc/locale.conf:LANG=zh_CN.UTF-8
+append-line /etc/locale.conf:
+write /etc/default/locale:LANG=zh_CN.UTF-8
+append-line /etc/default/locale:
+run-command locale-gen zh_CN.UTF-8
+
+# 在调整磁盘大小后，需要重新安装 grub
+run-command grub-install /dev/sda
+# 禁止 grub 检测其他系统，加快启动速度
+# append-line /etc/default/grub:GRUB_DISABLE_OS_PROBER=true
+# 更新 grub 设置
+run-command update-grub
+
+# 添加 docker keyring
+run-command install -m 0755 -d /etc/apt/keyrings
+run-command curl -fsSL https://mirrors.cernet.edu.cn/docker-ce/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+run-command chmod a+r /etc/apt/keyrings/docker.gpg
+
+# 修改 apt 镜像源
+delete /etc/apt/sources.list
+delete /etc/apt/sources.list.d/ubuntu.sources
+copy-in ./include/apt/ubuntu-2404.sources:/etc/apt/sources.list.d/
+
+# 禁用自动升级
+run-command sed -i 's|1|0|g' /etc/apt/apt.conf.d/10periodic
+run-command sed -i 's|1|0|g' /etc/apt/apt.conf.d/20auto-upgrades
+
+# 更新 apt 数据
+update
+# 更新现有包
+run-command apt full-upgrade -y
+# 安装基础软件包
+install sudo,qemu-guest-agent,wget,curl,net-tools,nano,vim,tmux,htop,ncdu,axel,nvtop,docker-ce
+
+# 禁用 apt 更新提示
+run-command systemctl disable motd-news.timer apt-daily.timer apt-daily-upgrade.timer update-notifier-download.timer update-notifier-motd.timer
+
+
+# 禁止 root 用户通过 ssh 登录
+copy-in ./include/sshd/00-user-init.conf:/etc/ssh/sshd_config.d/
+
+# 防火墙放行
+run-command ufw allow 22/tcp
+run-command ufw allow 22/udp
+run-command ufw --force enable
+
+# 禁用登录时执行提示脚本
+run-command chmod -x /etc/update-motd.d/10-help-text /etc/update-motd.d/90-updates-available /etc/update-motd.d/91-release-upgrade
+
+# 控制 cloud-init 步骤
+copy-in ./include/cloud-init/99-skip-apt.cfg:/etc/cloud/cloud.cfg.d/
+
+# 添加全局 pip 镜像源
+append-line /etc/pip.conf:[global]
+append-line /etc/pip.conf:index-url=https://mirrors.cernet.edu.cn/pypi/web/simple
+
+# 下载安装 miniconda3
+copy-in ./download/Miniconda3-latest-Linux-x86_64.sh:/
+run-command bash Miniconda3-latest-Linux-x86_64.sh -b -p /opt/miniconda3
+delete /Miniconda3-latest-Linux-x86_64.sh
+
+# 初始化 conda（全局生效）
+run-command /opt/miniconda3/bin/conda init --system
+# 默认激活 base 环境
+append-line /etc/profile.d/conda.sh:conda activate base
