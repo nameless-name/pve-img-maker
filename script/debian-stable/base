@@ -1,0 +1,60 @@
+#!/bin/bash
+# 设置时区为中国
+timezone Asia/Shanghai
+
+# 设置语言环境为中文
+run-command sed -i '/^# zh_CN.UTF-8 UTF-8/s/^# //' /etc/locale.gen
+write /etc/locale.conf:LANG=zh_CN.UTF-8
+append-line /etc/locale.conf:
+write /etc/default/locale:LANG=zh_CN.UTF-8
+append-line /etc/default/locale:
+run-command locale-gen zh_CN.UTF-8
+
+# 在调整磁盘大小后，需要重新安装 grub
+run-command grub-install /dev/sda
+# 禁止 grub 检测其他系统，加快启动速度
+append-line /etc/default/grub:GRUB_DISABLE_OS_PROBER=true
+# 更新 grub 设置
+run-command update-grub
+
+# 添加 tailscale keyring
+run-command wget -q https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg -O /usr/share/keyrings/tailscale-archive-keyring.gpg
+
+# 修改 apt 镜像源
+delete /etc/apt/sources.list
+delete /etc/apt/sources.list.d/debian.sources
+copy-in ./include/apt/debian-stable.sources:/etc/apt/sources.list.d/
+
+# 更新 apt 数据
+update
+# 更新现有包
+run-command apt full-upgrade -y
+# 安装基础软件包
+install sudo,qemu-guest-agent,wget,curl,git,net-tools,nano,vim,tmux,htop,btop,nethogs,iftop,ncdu,axel,fish,arp-scan,nmap,unar,tailscale,iptables
+
+# 禁用自动升级
+run-command systemctl disable unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer
+
+# 禁用开机自动启动 tailscale
+run-command systemctl disable tailscaled
+
+# 禁止 root 用户通过 ssh 登录
+append-line /etc/ssh/sshd_config.d/00-user-init.conf:PermitRootLogin no
+# 禁止 使用密码登录
+append-line /etc/ssh/sshd_config.d/00-user-init.conf:PasswordAuthentication no
+# 设置 ssh 的端口为 22
+append-line /etc/ssh/sshd_config.d/00-user-init.conf:Port 22
+
+# 添加全局 pip 镜像源
+append-line /etc/pip.conf:[global]
+append-line /etc/pip.conf:index-url=https://mirrors.cernet.edu.cn/pypi/web/simple
+
+# 下载安装 miniconda3
+copy-in ./download/Miniconda3-latest-Linux-x86_64.sh:/
+run-command bash Miniconda3-latest-Linux-x86_64.sh -b -p /opt/miniconda3
+delete /Miniconda3-latest-Linux-x86_64.sh
+
+# 初始化 conda（全局生效）
+run-command /opt/miniconda3/bin/conda init --system
+# 默认激活 base 环境
+append-line /etc/profile.d/conda.sh:conda activate base
