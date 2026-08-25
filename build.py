@@ -1,21 +1,22 @@
+#!/usr/bin/env python3
 """
 Interactive QCOW2 Image Builder with optional Dry Run mode.
 """
-import os
 import sys
-import shutil
 from datetime import datetime
+from pathlib import Path
 import curses
 
 # === Configuration ===
 IMAGE_SIZE = '32G'
-DOWNLOAD_DIR = os.path.abspath('./download')
-OUTPUT_DIR = os.path.abspath('./output')
-WORKDIR_BASE = '/dev/shm/build'
+DOWNLOAD_DIR = Path('./download').resolve()
+OUTPUT_DIR = Path('./output').resolve()
+TEMP_DIR = Path('/dev/shm/img-maker').resolve()
 
 BASE_IMAGE_URLS = {
-    'debian-13': 'https://cdimage.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2',
+    'debian-stable': 'https://cdimage.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2',
     'ubuntu-2204': 'https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img',
+    'ubuntu-2404': 'https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img',
 }
 
 # Global dry run flag
@@ -23,10 +24,11 @@ DRY_RUN = '--dry-run' in sys.argv
 
 def run_cmd(cmd):
     if DRY_RUN:
-        print(f"[Dry Run] $ {' '.join(cmd)}")
+        print(f"[Dry Run] $ {' '.join(str(c) for c in cmd)}")
     else:
-        print(f"$ {' '.join(cmd)}")
-        os.system(' '.join(cmd))
+        print(f"$ {' '.join(str(c) for c in cmd)}")
+        import os
+        os.system(' '.join(str(c) for c in cmd))
 
 def tui_single_select(prompt, options):
     selected = 0
@@ -90,64 +92,74 @@ def tui_ordered_multi_select(options):
 
 def main():
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-
     # OS selection
     os_tag = tui_single_select("Select target OS:", list(BASE_IMAGE_URLS.keys()))
     base_url = BASE_IMAGE_URLS[os_tag]
-    base_name = os.path.basename(base_url)
-    base_path = os.path.join(DOWNLOAD_DIR, base_name)
-    script_dir = os.path.join('script', os_tag)
+    base_name = Path(base_url).name
+    base_path = DOWNLOAD_DIR.joinpath(base_name)
+    script_dir = Path('script').joinpath(os_tag)
 
     # Validate script files
-    base_script = os.path.join(script_dir, 'base')
-    clean_script = os.path.join(script_dir, 'clean')
-    if not os.path.isfile(base_script):
-        sys.exit(f"Missing script: {base_script}")
-    if not os.path.isfile(clean_script):
-        sys.exit(f"Missing script: {clean_script}")
+    base_script = script_dir.joinpath('base')
+    clean_script = script_dir.joinpath('clean')
+    if not base_script.is_file():
+        sys.exit(f"❌ Missing script: {base_script}")
+    if not clean_script.is_file():
+        sys.exit(f"❌ Missing script: {clean_script}")
 
     # Choose customization scripts
     all_scripts = sorted(
-        f for f in os.listdir(script_dir)
-        if os.path.isfile(os.path.join(script_dir, f)) and f not in ['base', 'clean']
+        f.name for f in script_dir.iterdir()
+        if f.is_file() and f.name not in ['base', 'clean']
     )
     middle_scripts = tui_ordered_multi_select(all_scripts) if all_scripts else []
     scripts = ['base'] + middle_scripts + ['clean']
 
     # Prepare directories
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    workdir = os.path.join(WORKDIR_BASE, timestamp)
-    os.makedirs(workdir, exist_ok=True)
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    workdir = TEMP_DIR.joinpath('img-maker-build', timestamp)
+    workdir.mkdir(parents=True, exist_ok=True)
+    tmpdir = TEMP_DIR.joinpath('tmp')
+    tmpdir.mkdir(parents=True, exist_ok=True)
 
     # Download if needed
-    if not os.path.exists(base_path):
-        run_cmd(["axel", base_url ,'-o', base_path])
+    if not base_path.exists():
+        run_cmd(["axel", base_url, '-o', str(base_path)])
     else:
-        print(f"Using existing image: {base_path}")
+        print(f"✅ Using existing image: {base_path}")
+
+    # Download miniconda if needed
+    miniconda_path = DOWNLOAD_DIR.joinpath('Miniconda3-latest-Linux-x86_64.sh')
+    miniconda_url = 'https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh'
+    if not miniconda_path.exists():
+        run_cmd(["axel", miniconda_url, '-o', str(miniconda_path)])
+    else:
+        print(f"✅ Using existing miniconda: {miniconda_path}")
 
     # Image paths
-    image_path = os.path.join(workdir, f"{timestamp}.img")
-    compressed_path = os.path.join(workdir, f"{timestamp}-compressed.img")
+    image_path = workdir.joinpath(f"{timestamp}.img")
+    compressed_path = workdir.joinpath(f"{timestamp}-compressed.img")
 
     # Build and customize
-    run_cmd(['qemu-img', 'create', '-f', 'qcow2', image_path, IMAGE_SIZE])
-    run_cmd(['virt-resize', '--expand', '/dev/sda1', base_path, image_path])
-    customize_cmd = ['virt-customize', '-a', image_path]
+    run_cmd(['qemu-img', 'create', '-f', 'qcow2', str(image_path), IMAGE_SIZE])
+    run_cmd(['virt-resize', '--expand', '/dev/sda1', str(base_path), str(image_path)])
+    customize_cmd = ['virt-customize', '--smp', '32', '-m', '8192', '-a', str(image_path)]
     for s in scripts:
-        customize_cmd += ['--commands-from-file', os.path.join(script_dir, s)]
+        customize_cmd += ['--commands-from-file', str(script_dir.joinpath(s))]
     run_cmd(customize_cmd)
 
     # Compress
-    run_cmd(['virt-sparsify', '--compress', '--tmp', '/dev/shm/', image_path, compressed_path])
+    run_cmd(['virt-sparsify', '--compress', '--tmp', str(tmpdir), str(image_path), str(compressed_path)])
 
     # Final file name
     tag = os_tag + ('-' + '-'.join(middle_scripts) if middle_scripts else '')
     final_img = f"{tag}-{timestamp}.img"
-    final_dest = os.path.join(OUTPUT_DIR, final_img)
-    run_cmd(['cp', compressed_path, final_dest])
-    run_cmd(['rm', '-rf', workdir])
-    print(f"\nFinal image ready at: {final_dest}")
+    final_dest = OUTPUT_DIR.joinpath(final_img)
+    run_cmd(['cp', str(compressed_path), str(final_dest)])
+    run_cmd(['rm', '-r', str(workdir)])
+    print(f"\n📋 Scripts used: {' -> '.join(scripts)}")
+    print(f"\n🎉 Final image ready at: {final_dest}")
 
 if __name__ == '__main__':
     main()
